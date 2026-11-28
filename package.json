@@ -1,0 +1,82 @@
+{
+  "name": "twiceless",
+  "version": "1.1.0",
+  "description": "Do it once, never twice. Stripe-style Idempotency-Key handling for Express, Hono, Fastify and Fetch-API runtimes, plus once() for de-duplicating webhook events and jobs. Zero dependencies.",
+  "keywords": [
+    "idempotency",
+    "idempotency-key",
+    "idempotent",
+    "idempotent-requests",
+    "duplicate-requests",
+    "double-charge",
+    "deduplication",
+    "dedupe",
+    "exactly-once",
+    "retry",
+    "webhook",
+    "webhooks",
+    "webhook-deduplication",
+    "stripe",
+    "express",
+    "express-middleware",
+    "hono",
+    "fastify",
+    "nextjs",
+    "cloudflare-workers",
+    "redis",
+    "ietf",
+    "zero-dependencies"
+  ],
+  "license": "MIT",
+  "author": "CK Giri <ckgdev@gmail.com>",
+  "funding": "https://github.com/ckgiri/twiceless?sponsor=1",
+  "homepage": "https://github.com/ckgiri/twiceless",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ckgiri/twiceless.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ckgiri/twiceless/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run",
+    "typecheck": "tsc -p .",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^20.14.0",
+    "express": "^5.1.0",
+    "fastify": "^5.2.0",
+    "hono": "^4.6.0",
+    "tsup": "^8.3.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}
