@@ -77,20 +77,15 @@ export function fastifyAdapter(core: Core): FastifyPlugin {
       return payload;
     });
 
-    // The response never reached onSend (e.g. the client went away): release the key.
-    const release = async (request: FastifyLikeRequest) => {
+    // The response was sent without onSend: release the key. Not hooked to onRequestAbort, because the handler
+    // may still be running after the client has gone, and its retry must not start a second run.
+    instance.addHook("onResponse", async (request: FastifyLikeRequest) => {
       const decision = pending.get(request);
       if (decision) {
         pending.delete(request);
         await decision.abort();
       }
-    };
-    instance.addHook("onResponse", release);
-    try {
-      instance.addHook("onRequestAbort", release); // Fastify 4.18+
-    } catch {
-      // older Fastify: the lock still expires after lockTtl
-    }
+    });
   };
 
   // Same as wrapping with fastify-plugin: apply the hooks to the scope that registers the plugin.

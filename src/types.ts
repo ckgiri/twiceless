@@ -28,6 +28,8 @@ export interface IdempotencyRecord {
   state: "in_progress" | "completed";
   fingerprint: string;
   createdAt: number;
+  /** Identifies the attempt that wrote the record. Missing in records written by 1.1.0 and earlier. */
+  owner?: string;
   response?: StoredResponse;
 }
 

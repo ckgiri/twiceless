@@ -97,6 +97,8 @@ export function createCore(options: IdempotencyOptions = {}): Core {
       scope === undefined || scope === null || scope === ""
         ? `idem:k:${key}`
         : `idem:s:${encodeURIComponent(String(scope))}:${key}`;
+    // Outlives the lock, so a changed request is still refused when the lock expired without a stored response.
+    const fingerprintKey = `fp:${storeKey}`;
     const fingerprint = await fingerprintOf(request);
     const deadline = Date.now() + wait;
 
@@ -109,9 +111,61 @@ export function createCore(options: IdempotencyOptions = {}): Core {
         }),
       }) as const;
 
+    const mismatch = () =>
+      ({
+        action: "respond",
+        replayed: false,
+        response: problem(
+          422,
+          "Unprocessable Content",
+          `This ${header} was already used for a different request. Use a new key for a new request.`,
+        ),
+      }) as const;
+
+    // One id per attempt, so an attempt that outlived its lock can't release what a newer one holds.
+    const owner = globalThis.crypto.randomUUID();
+    const claim = { fingerprint, owner };
+
+    const differs = (seen: unknown) => isRecord(seen) && seen.fingerprint !== fingerprint;
+
+    // Called with the lock held. Returns false when another attempt got in between because this one stalled past its lock.
+    const claimFingerprint = async () => {
+      if (await store.setIfAbsent(fingerprintKey, claim, ttl)) return true;
+      const seen = await store.get(fingerprintKey);
+      if (!isRecord(seen) || differs(seen)) return false;
+      // A repeat after a crash: renew it. If this fails, the earlier fingerprint still stands.
+      await store.set(fingerprintKey, claim, ttl).catch(() => {});
+      return true;
+    };
+
+    const deleteIfOwn = async (name: string) => {
+      const current = await store.get(name);
+      if (isRecord(current) && current.owner === owner) await store.delete(name);
+    };
+
+    // Fingerprint first: once the lock is gone, the next request may already hold both.
+    const release = async () => {
+      await deleteIfOwn(fingerprintKey);
+      await deleteIfOwn(storeKey);
+    };
+
     for (let races = 0; ; ) {
-      const lock: IdempotencyRecord = { state: "in_progress", fingerprint, createdAt: Date.now() };
+      // Checked before locking so a changed request never holds the lock while the original is retried.
+      if (differs(await store.get(fingerprintKey))) return mismatch();
+      const lock: IdempotencyRecord = { state: "in_progress", fingerprint, createdAt: Date.now(), owner };
       if (await store.setIfAbsent(storeKey, lock, lockTtl)) {
+        let claimed: boolean;
+        try {
+          claimed = await claimFingerprint();
+        } catch (error) {
+          await deleteIfOwn(storeKey).catch(() => {});
+          throw error;
+        }
+        if (!claimed) {
+          await deleteIfOwn(storeKey);
+          if (++races > 10) return conflict();
+          continue; // look again: answers 422, replays or takes the lock
+        }
         let settled = false;
         return {
           action: "proceed",
@@ -120,13 +174,14 @@ export function createCore(options: IdempotencyOptions = {}): Core {
             if (settled) return;
             settled = true;
             if (!shouldCache(response.status)) {
-              await store.delete(storeKey);
+              await release();
               return;
             }
             const record: IdempotencyRecord = {
               state: "completed",
               fingerprint,
               createdAt: lock.createdAt,
+              owner,
               response: {
                 status: response.status,
                 headers: pickHeaders(response.headers, responseHeaders),
@@ -136,14 +191,17 @@ export function createCore(options: IdempotencyOptions = {}): Core {
             try {
               await store.set(storeKey, record, ttl);
             } catch (error) {
-              await store.delete(storeKey).catch(() => {});
+              // The handler ran, so only the lock goes: the same request may retry, a changed one may not.
+              await deleteIfOwn(storeKey).catch(() => {});
               throw error;
             }
+            // The stored record has its own fingerprint. If this fails, the extra key expires by itself.
+            await store.delete(fingerprintKey).catch(() => {});
           },
           async abort() {
             if (settled) return;
             settled = true;
-            await store.delete(storeKey);
+            await release();
           },
         };
       }
@@ -155,17 +213,7 @@ export function createCore(options: IdempotencyOptions = {}): Core {
         continue;
       }
 
-      if (existing.fingerprint !== fingerprint) {
-        return {
-          action: "respond",
-          replayed: false,
-          response: problem(
-            422,
-            "Unprocessable Content",
-            `This ${header} was already used for a different request. Use a new key for a new request.`,
-          ),
-        };
-      }
+      if (existing.fingerprint !== fingerprint) return mismatch();
       if (existing.state === "completed" && existing.response) {
         return { action: "respond", replayed: true, response: existing.response };
       }

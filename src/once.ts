@@ -32,6 +32,8 @@ export class OnceInProgressError extends Error {
 
 interface OnceRecord {
   state: "running" | "done";
+  /** Identifies the run holding the key, so a run that outlived its lock can't release a newer one. */
+  owner?: string;
   result?: unknown;
 }
 
@@ -52,15 +54,22 @@ export async function once<T>(key: string, fn: () => T | Promise<T>, options: On
   let local = running.get(store);
   if (!local) running.set(store, (local = new Map()));
 
+  const owner = globalThis.crypto.randomUUID();
+
   for (;;) {
-    if (await store.setIfAbsent(storeKey, { state: "running" } satisfies OnceRecord, lockTtl)) {
+    if (await store.setIfAbsent(storeKey, { state: "running", owner } satisfies OnceRecord, lockTtl)) {
       const run = (async () => {
         try {
           const result = await fn();
           await store.set(storeKey, { state: "done", result } satisfies OnceRecord, ttl);
           return result;
         } catch (error) {
-          await store.delete(storeKey).catch(() => {});
+          try {
+            const current = (await store.get(storeKey)) as OnceRecord | undefined | null;
+            if (current?.owner === owner) await store.delete(storeKey);
+          } catch {
+            // the key still expires after lockTtl
+          }
           throw error;
         }
       })();

@@ -185,6 +185,7 @@ app.post("/checkout", authenticate, expressIdempotency({ store, scope: (req) => 
 | First request with a key | Your response, stored for `ttl` (24h) | Yes |
 | Same key, same request | Stored status, body, `content-type` and `location`, plus `Idempotent-Replayed: true` | No |
 | Same key, different method, path or body | `422 Unprocessable Content` | No |
+| Same key, same request, after the process died or the handler ran past `lockTtl` (60s) | Your response; no stored one exists yet | Yes, again |
 | Same key while the first is still running | `409 Conflict` with `Retry-After: 1`, or with `waitForInFlight` the first one's response once it finishes | No |
 | Handler answered 5xx or threw | Your error response; nothing is stored, the key is released so a retry runs again | Yes, again on retry |
 | No key | Passes through (or `400` with `required: true`) | Yes |
@@ -208,8 +209,8 @@ Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) `application/probl
 | `header` | `"Idempotency-Key"` | Request header with the key. A quoted value (`"abc"`, the IETF structured-field form) is accepted too |
 | `methods` | `["POST", "PATCH"]` | Methods that are handled; others pass through |
 | `required` | `false` | Answer `400` when the header is missing |
-| `ttl` | `86400000` (24h) | How long a finished response is kept for replays, in ms |
-| `lockTtl` | `60000` (60s) | How long an in-progress lock lives if the process dies mid-request, in ms |
+| `ttl` | `86400000` (24h) | How long a finished response is kept for replays, in ms. An unfinished request's fingerprint is kept this long too, counted from its latest attempt |
+| `lockTtl` | `60000` (60s) | How long an in-progress lock lives, in ms. It is not renewed, so set it above your slowest handler |
 | `waitForInFlight` | `false` | `true` waits up to 10s for the first request and replays its response instead of `409`; a number sets the wait in ms |
 | `fingerprint` | SHA-256 of method, path with query, body | `(req) => string`. Requests with the same key must have the same fingerprint, or they get `422` |
 | `scope` | none | `(req) => string \| undefined`, namespaces keys per user or tenant |
@@ -287,6 +288,8 @@ Also has `size`, `clear()` and `dispose()` (stops the timer).
 ## Good to know
 
 - **The memory store is per process.** With several instances, serverless functions or a restart in between, retries can land somewhere else. Use `redisStore()` (or your own store) in production.
+- **A crash can run the handler twice.** If the process dies after charging the card but before the response is stored, a retry of the same request runs the handler again once `lockTtl` has passed. A handler that takes longer than `lockTtl` has the same problem without a crash. Pass the key on to your payment provider, or record it in the same database transaction as the order. A different body under that key still gets `422`.
+- **A client that disconnects doesn't free the key.** The handler keeps running, a retry in the meantime gets `409`, and a later one gets the stored response. If your handler never ends the response after a disconnect, the key stays locked until `lockTtl` passes.
 - **Clients choose the key.** Reuse the same key for every retry of one operation and create a new one for each new operation, e.g. `crypto.randomUUID()` when the checkout form loads. A new key per click defeats the purpose.
 - **Responses are stored and replayed.** Anyone who sends the same key (within the same `scope`) gets the stored response for `ttl`, so don't return secrets you wouldn't want replayed, and use `scope` for per-user endpoints.
 - Only `content-type` and `location` are replayed by default; `set-cookie` and other headers aren't (add them to `responseHeaders` if you need them).

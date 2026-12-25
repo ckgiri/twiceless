@@ -119,6 +119,197 @@ describe("createIdempotency().begin()", () => {
     expect((await idem.begin(req())).action).toBe("proceed");
   });
 
+  describe("after the lock expires without a stored response", () => {
+    const changed = req({ body: '{"a":2}' });
+    const setup = (ttl = 100_000) => {
+      const clock = { t: 1_000_000 };
+      const store = memoryStore({ now: () => clock.t, sweepInterval: 0 });
+      const make = () => createIdempotency({ store, ttl, lockTtl: 1_000 });
+      return { clock, store, make };
+    };
+    const proceed = async (idem: ReturnType<typeof createIdempotency>, request = req()) => {
+      const d = await idem.begin(request);
+      if (d.action !== "proceed") throw new Error("expected proceed");
+      return d;
+    };
+
+    it("refuses a changed request after a crash and still runs the original again", async () => {
+      const { clock, make } = setup();
+      await proceed(make()); // the process dies here
+      clock.t += 1_001;
+      const restarted = make();
+      expect(await restarted.begin(changed)).toMatchObject({ response: { status: 422 } });
+      const retry = await proceed(restarted);
+      await retry.complete(ok);
+      expect(await restarted.begin(req())).toMatchObject({ replayed: true });
+      expect(await restarted.begin(changed)).toMatchObject({ response: { status: 422 } });
+    });
+
+    it("refuses a changed request while a handler runs longer than lockTtl", async () => {
+      const { clock, make } = setup();
+      const idem = make();
+      const slow = await proceed(idem);
+      clock.t += 1_001;
+      expect(await idem.begin(changed)).toMatchObject({ response: { status: 422 } });
+      await slow.complete(ok);
+      expect(await idem.begin(req())).toMatchObject({ replayed: true });
+    });
+
+    it("keeps the fingerprint for ttl, counted from the latest attempt", async () => {
+      const { clock, make } = setup(10_000);
+      const idem = make();
+      await proceed(idem);
+      clock.t += 9_000;
+      await proceed(idem); // a second crash renews it
+      clock.t += 9_000;
+      expect(await idem.begin(changed)).toMatchObject({ response: { status: 422 } });
+      clock.t += 1_001;
+      await proceed(idem, changed);
+    });
+
+    it("frees the key for a changed request after a 5xx or an abort", async () => {
+      const { make } = setup();
+      const idem = make();
+      await (await proceed(idem)).complete({ ...ok, status: 503 });
+      await (await proceed(idem, changed)).abort();
+      await proceed(idem);
+    });
+
+    it("leaves one entry per completed key", async () => {
+      const { store, make } = setup();
+      await (await proceed(make())).complete(ok);
+      expect(store.size).toBe(1);
+    });
+
+    it("still refuses a changed request when storing the response failed", async () => {
+      const { store: inner } = setup();
+      const store: Store = {
+        ...inner,
+        set: async (key, value, ttlMs) => {
+          if ((value as { state?: string }).state === "completed") throw new Error("store down");
+          await inner.set(key, value, ttlMs);
+        },
+      };
+      const idem = createIdempotency({ store });
+      await expect((await proceed(idem)).complete(ok)).rejects.toThrow("store down");
+      expect(await idem.begin(changed)).toMatchObject({ response: { status: 422 } });
+      await proceed(idem);
+    });
+
+    it("refuses a changed request that stalled past its lock while the original finished", async () => {
+      const { clock, store: inner, make } = setup();
+      let stall = true;
+      const store: Store = {
+        ...inner,
+        setIfAbsent: async (key, value, ttlMs) => {
+          if (stall && key.startsWith("fp:")) {
+            stall = false;
+            clock.t += 1_001; // the changed request's lock expires here
+            const original = await proceed(make());
+            const wrote = await inner.setIfAbsent(key, value, ttlMs);
+            await original.complete(ok);
+            return wrote;
+          }
+          return inner.setIfAbsent(key, value, ttlMs);
+        },
+      };
+      expect(await createIdempotency({ store, lockTtl: 1_000 }).begin(changed)).toMatchObject({ response: { status: 422 } });
+      expect(await make().begin(req())).toMatchObject({ replayed: true });
+    });
+
+    it("a handler that outlived its lock and failed does not release a newer attempt", async () => {
+      const { clock, make } = setup();
+      const idem = make();
+      const slow = await proceed(idem);
+      clock.t += 1_001;
+      const newer = await proceed(idem);
+      await slow.abort();
+      expect(await idem.begin(req())).toMatchObject({ response: { status: 409 } });
+      expect(await idem.begin(changed)).toMatchObject({ response: { status: 422 } });
+      await newer.complete(ok);
+      expect(await idem.begin(req())).toMatchObject({ replayed: true });
+    });
+
+    it("a failed retry does not delete the response an earlier attempt stored", async () => {
+      const { clock, make } = setup();
+      const idem = make();
+      const slow = await proceed(idem);
+      clock.t += 1_001;
+      const newer = await proceed(idem);
+      await slow.complete(ok);
+      await newer.complete({ ...ok, status: 500 });
+      expect(await idem.begin(req())).toMatchObject({ replayed: true });
+    });
+
+    it("a late failure does not free the key when a newer attempt crashed", async () => {
+      const { clock, make } = setup();
+      const idem = make();
+      const slow = await proceed(idem);
+      clock.t += 1_001;
+      await proceed(idem); // crashes, its effect may have happened
+      clock.t += 1_001;
+      await slow.abort();
+      expect(await idem.begin(changed)).toMatchObject({ response: { status: 422 } });
+    });
+
+    it("a handler that failed after its lock expired still frees the key", async () => {
+      const { clock, make } = setup();
+      const idem = make();
+      const slow = await proceed(idem);
+      clock.t += 1_001;
+      await slow.abort();
+      await proceed(idem, changed);
+    });
+
+    it("keeps fingerprints of different scopes apart", async () => {
+      const { clock, store } = setup();
+      const idem = createIdempotency({ store, lockTtl: 1_000, scope: (raw) => raw.user });
+      await proceed(idem, req({ raw: { user: "a" } }));
+      clock.t += 1_001;
+      await proceed(idem, req({ raw: { user: "b" }, body: '{"a":2}' }));
+      expect(await idem.begin(req({ raw: { user: "a" }, body: '{"a":2}' }))).toMatchObject({ response: { status: 422 } });
+    });
+
+    it("waitForInFlight takes over from a dead process, and a changed request does not wait", async () => {
+      const store = memoryStore();
+      await proceed(createIdempotency({ store, lockTtl: 100 }));
+      const idem = createIdempotency({ store, lockTtl: 100, waitForInFlight: 2_000 });
+      const waiting = idem.begin(req());
+      expect(await idem.begin(changed)).toMatchObject({ response: { status: 422 } });
+      expect((await waiting).action).toBe("proceed");
+      store.dispose();
+    });
+
+    it("reads records written by 1.1.0", async () => {
+      const { store, make } = setup();
+      const old = make();
+      await (await proceed(old)).complete(ok);
+      const { owner: _owner, ...record } = (await store.get("idem:k:key-1")) as Record<string, unknown>;
+      await store.set("idem:k:key-1", record, 100_000);
+      expect(await old.begin(req())).toMatchObject({ replayed: true });
+      expect(await old.begin(changed)).toMatchObject({ response: { status: 422 } });
+    });
+
+    it("rechecks the fingerprint once it holds the lock", async () => {
+      const { clock, store: inner, make } = setup();
+      let stall = true;
+      const store: Store = {
+        ...inner,
+        // Between the first look and the lock, another process starts the original request and dies.
+        setIfAbsent: async (key, value, ttlMs) => {
+          if (stall) {
+            stall = false;
+            await proceed(make());
+            clock.t += 1_001;
+          }
+          return inner.setIfAbsent(key, value, ttlMs);
+        },
+      };
+      expect(await createIdempotency({ store }).begin(changed)).toMatchObject({ response: { status: 422 } });
+      await proceed(make()); // the refused request did not keep the lock
+    });
+  });
+
   it("releases the key if storing the response fails", async () => {
     const inner = memoryStore();
     const store: Store = { ...inner, set: async () => Promise.reject(new Error("store down")) };

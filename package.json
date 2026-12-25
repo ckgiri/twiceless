@@ -1,6 +1,6 @@
 {
   "name": "twiceless",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Do it once, never twice. Stripe-style Idempotency-Key handling for Express, Hono, Fastify and Fetch-API runtimes, plus once() for de-duplicating webhook events and jobs. Zero dependencies.",
   "keywords": [
     "idempotency",

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { dedupe, memoryStore, once, OnceInProgressError } from "../src/index.js";
 
 describe("once()", () => {
@@ -75,6 +75,24 @@ describe("once()", () => {
     const error = await once("stuck", () => 1, { store, wait: 60 }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(OnceInProgressError);
     expect(error).toMatchObject({ code: "TWICELESS_IN_PROGRESS", key: "stuck" });
+  });
+
+  it("a run that outlived its lock and threw does not release a newer run", async () => {
+    let t = 0;
+    const store = memoryStore({ now: () => t, sweepInterval: 0 });
+    let failOld!: (e: Error) => void;
+    let finishNew!: (v: string) => void;
+    const old = once("k", () => new Promise<string>((_, reject) => (failOld = reject)), { store, lockTtl: 1_000 });
+    await vi.waitFor(() => expect(failOld).toBeTypeOf("function"));
+    t = 1_001;
+    const newer = once("k", () => new Promise<string>((resolve) => (finishNew = resolve)), { store, lockTtl: 1_000 });
+    await vi.waitFor(() => expect(finishNew).toBeTypeOf("function"));
+    failOld(new Error("late failure"));
+    await expect(old).rejects.toThrow("late failure");
+    expect(await store.get("once:k")).toMatchObject({ state: "running" });
+    finishNew("done");
+    expect(await newer).toEqual({ executed: true, result: "done" });
+    expect(await once("k", async () => "again", { store })).toEqual({ executed: false, result: "done" });
   });
 
   it("uses a shared in-process store by default", async () => {

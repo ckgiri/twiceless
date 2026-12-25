@@ -18,7 +18,6 @@ export interface ExpressLikeResponse {
   getHeaders(): Record<string, any>;
   write(...args: any[]): any;
   end(...args: any[]): any;
-  on(event: string, listener: (...args: any[]) => void): unknown;
 }
 
 export type ExpressMiddleware = (req: any, res: any, next: (err?: unknown) => void) => void;
@@ -99,12 +98,8 @@ export function expressAdapter(core: Core): ExpressMiddleware {
             .finally(() => end.call(res, chunk, encoding, callback));
           return res;
         };
-        res.on("close", () => {
-          if (!ended) {
-            ended = true;
-            decision.abort().catch(() => {});
-          }
-        });
+        // No release on "close": the client may be gone while the handler still runs, and its retry must not
+        // start a second run. A handler that never ends the response leaves the lock to expire after lockTtl.
         next();
       })
       .catch(next);
