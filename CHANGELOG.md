@@ -2,7 +2,7 @@
 
 ## 1.1.1
 
-- Fixed: a request with a different method, path or body could run under a used key when the first request's lock had expired without a stored response (the process died, or the handler ran longer than `lockTtl`). It now gets `422` for `ttl`, and the original request can still be retried.
+- Fixed: a request with a different method, path or body could run under a used key when the first request's lock had expired without a stored response (the process died, or the handler ran longer than `lockTtl`). It now gets `422` for `ttl`, and the original request can still be retried. Reported by Prajyot More ([@prajyotdev530](https://github.com/prajyotdev530)).
 - An unfinished request uses a second store key, `fp:` plus the record's key, deleted when the response is stored or the key is released. A first request now makes 5 store calls instead of 2, and a replay 3 instead of 2. Custom stores need no changes.
 - Fixed (Express): the key was released when the client disconnected, even if the handler was still running, so a client that timed out and retried could run it a second time. The key is now held until the handler ends the response. The same early release was removed from the Fastify plugin's `onRequestAbort` hook.
 - Fixed: a request or `once()` run that outlived its lock and then failed could release the key held by a newer attempt, or delete a stored response.
